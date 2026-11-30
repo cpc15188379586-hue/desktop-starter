@@ -2,6 +2,7 @@ import { computed, reactive, ref } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Command } from "@tauri-apps/plugin-shell";
 import {
+  checkBackendHealth,
   clearLog,
   getGroups,
   getConfig,
@@ -11,7 +12,6 @@ import {
   runImport,
   saveConfig,
   testConnection,
-  waitForBackend,
   type DBConfig,
   type JobStatus,
   type SheetGroup,
@@ -248,49 +248,109 @@ export const dbReady = computed(() => !!(db.value.host && db.value.user && db.va
 export const canRun = computed(() => dbReady.value && !!xlsxPath.value && selectedCount.value > 0 && !job.running);
 
 export async function initBackend() {
+  if (starting) return;
+  starting = true;
+  backendError.value = "";
   try {
-    const command = Command.sidecar("binaries/python-backend", ["--port", "18765"]);
-    command.stdout.on("data", (line) => console.info("[python]", line));
-    command.stderr.on("data", (line) => console.error("[python]", line));
-    child = await command.spawn();
-    status.value = "Python 后端进程已启动，正在等待 API…";
+    // 自动恢复循环：失败后指数退避重试（2s/4s/…上限 10s），直到后端就绪
+    for (let attempt = 1; ; attempt++) {
+      status.value = attempt === 1
+        ? "正在启动桌面后端…"
+        : `后端未就绪，自动恢复中（第 ${attempt - 1} 次重试）…`;
+      try {
+        if (await startBackendOnce()) {
+          status.value = "后端已就绪";
+          backendError.value = "";
+          await afterBackendReady();
+          return;
+        }
+        backendError.value = `Python 后端启动失败（已尝试 ${attempt} 次），自动重试中…`;
+      } catch (e) {
+        backendError.value = `后端启动异常：${String(e)}（自动重试中…）`;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(2000 * attempt, 10000)));
+    }
+  } finally {
+    starting = false;
+  }
+}
 
-    await waitForBackend();
-    status.value = "后端已就绪";
+/** 手动重试入口（界面上「立即重试」按钮），自动重试仍在后台跑时是空操作。 */
+export function retryBackend() {
+  backendError.value = "";
+  void initBackend();
+}
 
-    const [cfg, g, tpl, st] = await Promise.all([
-      getConfig(),
-      getGroups(),
-      listTemplates(),
-      getStatus(),
-    ]);
-    // 迁移：旧版本连接配置存在后端，首次使用数据源管理时转为「默认数据源」
-    if (dsList.value.length === 0) {
-      const ds: DataSource = { id: newDsId(), name: "默认数据源", ...toDb(cfg ?? blankDb()) };
-      dsList.value = [ds];
-      activeDsId.value = ds.id;
-      persistDs();
-    }
-    if (!activeDs.value) {
-      activeDsId.value = dsList.value[0]?.id ?? "";
-      persistDs();
-    }
-    await testActive();
-    groups.value = g.groups;
-    templates.value = tpl.templates;
-    if (st.running) {
-      // 上次任务还没跑完：恢复进度并继续轮询（日志归属第一个被打开的会话）
-      Object.assign(job, st);
-      startPolling();
-    } else {
-      // 每次启动都是全新控制台：清掉后端里上次会话的历史日志
-      job.logs = [];
-      if (st.result) job.result = st.result;   // 只保留结果报告，控制台清空
-      await clearLog().catch(() => null);
-    }
-  } catch (e) {
-    backendError.value = String(e);
-    status.value = "后端启动失败";
+let childExited = false;
+let starting = false;
+
+/** 启动一次后端：先探活复用，再拉 sidecar；成功返回 true。 */
+async function startBackendOnce(): Promise<boolean> {
+  childExited = false;
+  // 端口上已有健康后端（上一会话残留 / 手动 python run.py）就直接复用，
+  // 避免 sidecar 绑端口冲突（address already in use）退出
+  if (await checkBackendHealth()) {
+    child = null;
+    return true;
+  }
+  const command = Command.sidecar("binaries/python-backend", ["--port", "18765"]);
+  command.stdout.on("data", (line) => console.info("[python]", line));
+  command.stderr.on("data", (line) => console.error("[python]", line));
+  // sidecar 进程退出（如绑端口失败、二进制缺失）时置位，等待逻辑提前失败
+  command.on("close", () => {
+    childExited = true;
+  });
+  command.on("error", () => {
+    childExited = true;
+  });
+  child = await command.spawn();
+  status.value = "Python 后端进程已启动，正在等待 API…";
+  return waitForBackendAlive(20_000);
+}
+
+/** 轮询 /api/health；sidecar 进程已退出时提前失败，不干等超时。 */
+async function waitForBackendAlive(timeoutMs: number): Promise<boolean> {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    if (await checkBackendHealth()) return true;
+    if (childExited) return false;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  // 超时边缘再探一次，给慢启动的 onefile 二进制最后机会
+  return checkBackendHealth();
+}
+
+/** 后端就绪后的初始化：配置 / 分组 / 模板 / 任务状态恢复。 */
+async function afterBackendReady() {
+  const [cfg, g, tpl, st] = await Promise.all([
+    getConfig(),
+    getGroups(),
+    listTemplates(),
+    getStatus(),
+  ]);
+  // 迁移：旧版本连接配置存在后端，首次使用数据源管理时转为「默认数据源」
+  if (dsList.value.length === 0) {
+    const ds: DataSource = { id: newDsId(), name: "默认数据源", ...toDb(cfg ?? blankDb()) };
+    dsList.value = [ds];
+    activeDsId.value = ds.id;
+    persistDs();
+  }
+  if (!activeDs.value) {
+    activeDsId.value = dsList.value[0]?.id ?? "";
+    persistDs();
+  }
+  await testActive();
+  groups.value = g.groups;
+  templates.value = tpl.templates;
+  if (st.running) {
+    // 上次任务还没跑完：恢复进度并继续轮询（日志归属第一个被打开的会话）
+    Object.assign(job, st);
+    startPolling();
+  } else {
+    // 每次启动都是全新控制台：清掉后端里上次会话的历史日志
+    job.logs = [];
+    if (st.result) job.result = st.result;   // 只保留结果报告，控制台清空
+    await clearLog().catch(() => null);
   }
 }
 

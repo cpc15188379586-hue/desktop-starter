@@ -20,6 +20,7 @@ import {
   nextStep,
   pickTemplate,
   prevStep,
+  retryBackend,
   sCurrentSheet,
   sDoneSheets,
   sError,
@@ -94,9 +95,12 @@ onBeforeUnmount(() => unlistenDrop?.());
   <div class="main-panels">
     <p v-if="backendError" class="error backend-error">
       {{ backendError }}
+      <button class="backend-retry-btn" type="button" title="立即重新连接后端" @click="retryBackend">
+        立即重试
+      </button>
       <span v-if="backendError.includes('Not Found')" class="hint" style="display:block">
         未找到 Python 后端程序（sidecar）。请在 backend 目录执行 `python build.py` 重新构建，
-        并把 dist/python-backend 复制为 src-tauri/binaries/python-backend-&lt;当前平台标识&gt; 后重启应用。
+        并把 dist/python-backend 复制为 src-tauri/binaries/python-backend-&lt;当前平台标识&gt;。
       </span>
     </p>
 

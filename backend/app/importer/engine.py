@@ -3,11 +3,12 @@
 """jsbos-hdms 基础数据导入引擎
 ================================
 
-由 docs/基础数据导入.py 抽象而来，供桌面可视化工具调用：
+由「基础数据导入.py」同步而来（2026-11-28 版模板，含病区/干体重/长期透析方案/ICD10 诊断等新功能），
+供桌面可视化工具调用：
 - 数据库地址 / 端口 / 账号 / 密码 / 库名 / 租户 全部参数化，不再硬编码；
 - 模板 xlsx 路径参数化；
 - 导入范围（sheet 列表）参数化，支持按业务单独导入，也支持一键导入全部；
-- 过程日志通过回调输出，便于界面实时展示。
+- 过程日志通过回调输出，便于界面实时展示；写入型 SQL 实时输出到日志。
 
 幂等性：所有表都先判重再插入，重复执行不会产生脏数据（与原脚本一致）。
 """
@@ -29,21 +30,32 @@ except ImportError as e:  # pragma: no cover
 
 
 # ============================================================================
-# 一、默认兜底值与映射（业务规则，与原脚本一致）
+# 一、配置区：换环境只改这一段
 # ============================================================================
 
-TENANT = 'rkkj'          # 租户码，写入 f_tenant_id（运行时由调用方覆盖）
+
+TENANT = 'rkkj'          # 租户码，写入 f_tenant_id（运行时由 run_import 参数覆盖）
 HOSPITAL_AREA = '1'      # 院区：1=浑南院区 2=皇姑院区
 SYSTEM_TYPE = '1'        # 系统类型：1=血透 2=腹透 3=CRRT 4=CKD
 TREAT_AREA = '0'         # 病区：0=一楼透析室 1=二楼透析室
 
 # 兜底默认值：只保留「库中 NOT NULL 且无默认值」的字段，其余交给库自己填
-DEFAULT_PATIENT_DIAGNOSIS = 'N18.900'       # f_diagnosis 必填，ICD10 码=慢性肾脏病5期
+#   实测 sql_mode 含 STRICT_TRANS_TABLES，不传以下 3 列会直接报
+#   1364 Field doesn't have a default value，删不掉：
+#       f_diagnosis / f_fistula_position / f_fistula_location
+#   库中已有默认值，无需兜底：f_source(默认1) f_identity_type(默认1)
+#       f_citizenship(默认CN) f_treat_state(默认1) f_cd_flag(默认0) f_high_risk(默认0)
+#   可空，无需兜底：base_user.f_dept、base_user.f_password
+DEFAULT_PATIENT_DIAGNOSIS = 'N18.001'       # f_diagnosis 必填，ICD10 码=慢性肾脏病5期（hdms_dict_icd10_diag 中存在；
+                                            # 旧默认 N18.900 不在诊断字典里，与系统不一致，20261128 起废弃）
 DEFAULT_VAS_POSITION = 'L'                  # f_fistula_position 必填，L=左 R=右
 DEFAULT_VAS_LOCATION = '1'                  # f_fistula_location 必填，1=前臂
 DEFAULT_USER_PASSWORD = '123456'            # 业务必填（不填则无法登录），非 DB 约束
 
-# 治疗室 → 床位分组（床位 sheet 未填「治疗区域」列时的兜底）
+# 床位归组：以「床位」sheet 的「治疗区域」列为准，脚本按分组名称查 hdms_bed_group_info.f_id。
+#   该列留空时才用下方 ROOM_GROUP 按治疗室兜底，并在导入报告里告警。
+#   旧版按床号分段（1-8/9-17/18-22）的硬编码已废弃：跨治疗室、22 床以后会错归。
+# 治疗室 → 床位分组（仅兜底用）
 ROOM_GROUP = {
     '治疗大厅北面': 'A区',
     '治疗大厅南面': 'B区',
@@ -71,6 +83,7 @@ ROLE_FALLBACK = {
 }
 
 # 抗凝剂名称 → ANTI_TYPE 编码
+# 注意「肝素钠」必须排在「低分子肝素钠」之前按精确键匹配，否则会被包含关系误判
 ANTI_TYPE_MAP = {
     '无肝素': '0', '肝素钠': '1', '低分子肝素钙': '2', '低分子肝素钠': '3',
     '枸橼酸钠': '4', '阿加曲班': '5', '萘莫司他': '6', '普通肝素': '1',
@@ -97,6 +110,7 @@ EXP_ATTR_MAP = {'透析器': '01', '灌流器': '02', '滤器': '01'}
 EQUIP_KIND_MAP = {'透析机': '01', '血滤机': '02', 'CRRT机': '03'}
 
 # 患者表「通路位置」列里的简称 → 血管通路类型标准名
+# （原表填的是通路类型，不是左/右位置；位置由 DEFAULT_VAS_POSITION 统一给）
 PATIENT_VAS_ALIAS = {
     '内瘘': '动静脉内瘘',
     '自体瘘': '动静脉内瘘',
@@ -116,31 +130,25 @@ PATIENT_VAS_ALIAS = {
 
 ID_TYPE_ID_CARD = '1'    # 身份证
 
-# 导入顺序（与模板第 2 行一致，共 20 项）
+# 默认转归状态：初次导入患者时自动建一条转归记录（hdms_cnrds_vest），口径与质控页面一致
+DEFAULT_VEST_STATE = '再次转入继续透析'
+
+# 导入顺序（与模板第 2 行一致）
 IMPORT_ORDER = [
     '字典分类', '字典值', '制造厂商', '设备型号',
     '治疗模式', '保险类型', '抗凝剂种类', '血管通路类型',
-    '透析液', '透析滤器', '班次', '治疗室', '治疗区域', '床位',
-    '透析机', '人员', '患者-基本信息', '套餐', '患者-治疗方案', '患者排班表',
+    '透析液', '透析滤器', '班次', '病区', '治疗室', '治疗区域', '床位',
+    '透析机', '人员', '患者-基本信息', '套餐', '患者-治疗方案',
+    '患者-干体重', '患者-长期透析方案', '患者排班表',
 ]
 
-# 「字典值」sheet 允许导入的字典类型白名单
+# 「字典值」sheet 允许导入的字典类型白名单（防止往里塞不该由模板维护的分类）
 DICT_VALUE_TYPES = {
     'EQUIP_KIND', 'EQ_STATE', 'JOB_TYPE', 'DEPT_ID', 'VAS_TYPE',
     'EXP_ATTR', 'EXP_UNITS', 'ANTI_TYPE', 'sex', 'Nation',
     'BLOOD_TYPE', 'MARITAL_STATUS', 'SOURCE', 'RELATION', 'TREAT_STATE',
-    'IDENTITY_TYPE',
+    'IDENTITY_TYPE', 'CD_DIAGNOSIS',
 }
-
-# 业务分组：界面按组勾选，可整组导入，也可单张表导入
-SHEET_GROUPS = [
-    {'id': 'dict',    'name': '基础字典',   'sheets': ['字典分类', '字典值', '治疗模式', '保险类型',
-                                                 '抗凝剂种类', '血管通路类型', '透析液', '透析滤器']},
-    {'id': 'device',  'name': '设备与床位', 'sheets': ['制造厂商', '设备型号', '班次', '治疗室',
-                                                 '治疗区域', '床位', '透析机']},
-    {'id': 'staff',   'name': '人员账号',   'sheets': ['人员']},
-    {'id': 'patient', 'name': '患者数据',   'sheets': ['患者-基本信息', '患者-治疗方案', '患者排班表']},
-]
 
 
 # ============================================================================
@@ -313,6 +321,24 @@ def calc_age(birthday: dt.date) -> int:
     return today.year - birthday.year - ((today.month, today.day) < (birthday.month, birthday.day))
 
 
+def pycode(name: str) -> str:
+    """姓名拼音码：取每个汉字拼音首字母大写（与系统「洪玉杰→HYJ」口径一致）。
+    依赖 pypinyin：pip install pypinyin；不可用或无中文时返回空串。"""
+    if not name:
+        return ''
+    try:
+        from pypinyin import lazy_pinyin, Style
+    except ImportError:
+        return ''
+    return ''.join(lazy_pinyin(name, style=Style.FIRST_LETTER)).upper()
+
+
+def current_quarter() -> str:
+    """当前年-季度，如 2026-Q4（转归记录 f_quarter 口径）。"""
+    today = dt.date.today()
+    return '%d-Q%d' % (today.year, (today.month - 1) // 3 + 1)
+
+
 # ============================================================================
 # 三、Excel 读取
 # ============================================================================
@@ -432,7 +458,12 @@ class DB2:
         cols = ', '.join('`%s`' % c for c in data)
         marks = ', '.join(['%s'] * len(data))
         sql = 'INSERT INTO `%s` (%s) VALUES (%s)' % (table, cols, marks)
-        self.execute(sql, list(data.values()))
+        self.cur.execute(sql, list(data.values()))
+
+    def update(self, table: str, data: dict, where: str, params=()) -> None:
+        sets = ', '.join('`%s`=%%s' % c for c in data)
+        sql = 'UPDATE `%s` SET %s WHERE %s' % (table, sets, where)
+        self.cur.execute(sql, list(data.values()) + list(params))
 
     def exists_column(self, table: str, column: str) -> bool:
         return bool(self.scalar(
@@ -444,10 +475,6 @@ class DB2:
             self.conn.rollback()
         else:
             self.conn.commit()
-        try:
-            self.conn.close()
-        except Exception:
-            pass
 
 
 # ============================================================================
@@ -456,34 +483,37 @@ class DB2:
 
 class Reporter:
     def __init__(self):
-        self.items = []   # (顺序, 表, 新增, 跳过, 警告, 错误)
+        self.items = []   # (顺序, 表, 新增, 更新, 跳过, 警告, 错误)
 
-    def add(self, name, added=0, skipped=0, warns=None, errors=None):
+    def add(self, name, added=0, skipped=0, warns=None, errors=None, updated=0):
         self.items.append({
             'name': name, 'added': added, 'skipped': skipped,
-            'warns': warns or [], 'errors': errors or [],
+            'warns': warns or [], 'errors': errors or [], 'updated': updated,
         })
 
     def summary(self):
         ta = sum(i['added'] for i in self.items)
         ts = sum(i['skipped'] for i in self.items)
+        tu = sum(i['updated'] for i in self.items)
         tw = sum(len(i['warns']) for i in self.items)
         te = sum(len(i['errors']) for i in self.items)
-        return ta, ts, tw, te
+        return ta, tu, ts, tw, te
 
     def render(self):
         out = []
         out.append('')
-        out.append('=' * 78)
-        out.append('%-24s %8s %8s %8s %8s' % ('数据表', '新增', '跳过(已存在)', '警告', '错误'))
-        out.append('-' * 78)
+        out.append('=' * 86)
+        out.append('%-24s %8s %8s %8s %8s %8s' % (
+            '数据表', '新增', '更新', '跳过(已存在)', '警告', '错误'))
+        out.append('-' * 86)
         for i in self.items:
-            out.append('%-24s %8d %8d %8d %8d' % (
-                i['name'], i['added'], i['skipped'], len(i['warns']), len(i['errors'])))
-        out.append('-' * 78)
-        ta, ts, tw, te = self.summary()
-        out.append('%-24s %8d %8d %8d %8d' % ('合计', ta, ts, tw, te))
-        out.append('=' * 78)
+            out.append('%-24s %8d %8d %8d %8d %8d' % (
+                i['name'], i['added'], i['updated'], i['skipped'],
+                len(i['warns']), len(i['errors'])))
+        out.append('-' * 86)
+        ta, tu, ts, tw, te = self.summary()
+        out.append('%-24s %8d %8d %8d %8d %8d' % ('合计', ta, tu, ts, tw, te))
+        out.append('=' * 86)
         for i in self.items:
             for w in i['warns'][:8]:
                 out.append('  [警告] %s：%s' % (i['name'], w))
@@ -562,6 +592,10 @@ class Importer:
         self.dicts = Dicts(db)
         self.room_ids = {}     # 治疗室名称 → f_id
         self.group_ids = {}    # 分组名称 → f_id
+        self.ward_ids = {}     # 病区名称 → hdms_dict_ward.f_id
+        self.icd_codes = {}    # ICD10 诊断：编码小写 → 编码；名称 → 编码
+        self.anticoag_ids = {} # 抗凝剂名称 → hdms_dict_anticoagulant.f_id
+        self.dialyzate_codes = {}  # 透析液名称 → f_dialyzate_code
         self.role_ids = {}     # 角色编码 → f_id
         self.vas_codes = {}    # 通路名称 → 编码
         self.bed_ids = {}      # 床位名称 → f_id
@@ -575,6 +609,66 @@ class Importer:
 
     def sheet(self, name) -> Sheet | None:
         return self.book.get(name)
+
+    def repair_delete_marks(self):
+        """存量兜底：把删除标记为 NULL 的历史数据归零。
+        实体 @TableLogic 查询条件是 f_delete_mark=0（不套 IFNULL），
+        NULL 行在页面上「看不见」——现场反馈的「透析器导入后查不到」即此问题。
+        幂等：没有 NULL 行时 rowcount=0。"""
+        tables = [
+            'hdms_dict_exp_info', 'hdms_dict_factory', 'hdms_dict_eq_type',
+            'hdms_dict_schedule', 'hdms_dict_anticoagulant', 'hdms_dict_ward',
+            'hdms_bed_room_info', 'hdms_bed_device_info', 'hdms_eq_equipment',
+            'base_dictionary_type', 'base_dictionary_data', 'base_role',
+            'base_user', 'base_user_relation',
+        ]
+        for t in tables:
+            if not self.db.exists_column(t, 'f_delete_mark'):
+                continue
+            self.db.cur.execute(
+                "UPDATE `%s` SET f_delete_mark=0 WHERE f_delete_mark IS NULL" % t)
+            n = self.db.cur.rowcount
+            if n:
+                self.log('  [修复] %s：%d 行 f_delete_mark NULL -> 0' % (t, n))
+
+    def resolve_area(self, sh, row, warns, label: str) -> str:
+        """「院区」列（名称或编码）→ HOSPTIAL_AREA 字典编码；留空用配置默认。"""
+        raw = (sh.get(row, '院区') or '').strip()
+        if not raw:
+            return HOSPITAL_AREA
+        code = self.dicts.code_by_name('HOSPTIAL_AREA', raw)
+        if not code and any(it['code'] == raw for it in self.dicts.items('HOSPTIAL_AREA')):
+            code = raw
+        if not code:
+            warns.append('%s 的院区「%s」不在字典 HOSPTIAL_AREA（浑南院区/皇姑院区），暂用默认 %s'
+                         % (label, raw, HOSPITAL_AREA))
+            return HOSPITAL_AREA
+        return code
+
+    def resolve_icd(self, raw: str, warns: list, label: str) -> str:
+        """「诊断」列（ICD 编码或名称）→ hdms_dict_icd10_diag 编码；匹配不到回默认并告警。"""
+        raw = (raw or '').strip()
+        if not raw:
+            return DEFAULT_PATIENT_DIAGNOSIS
+        if not self.icd_codes:
+            for code, name in self.db.all(
+                    "SELECT f_diag_code, f_diag_name FROM hdms_dict_icd10_diag "
+                    "WHERE IFNULL(f_delete_mark,0)=0 AND IFNULL(f_use_flag,'1')<>'0'"):
+                if code:
+                    self.icd_codes[code.lower()] = code
+                    self.icd_codes.setdefault(name, code) if name else None
+        hit = self.icd_codes.get(raw.lower()) or self.icd_codes.get(raw)
+        if not hit:
+            # 名称包含匹配（如填「慢性肾脏病5期」命中 N18.001）
+            for k, v in self.icd_codes.items():
+                if raw in k or k in raw:
+                    hit = v
+                    break
+        if not hit:
+            warns.append('%s 的诊断「%s」不在 ICD10 诊断字典（hdms_dict_icd10_diag），暂用默认 %s'
+                         % (label, raw, DEFAULT_PATIENT_DIAGNOSIS))
+            return DEFAULT_PATIENT_DIAGNOSIS
+        return hit
 
     # ---------------- 0. 字典分类 ----------------
     def imp_dict_type(self):
@@ -595,7 +689,6 @@ class Importer:
                 "AND IFNULL(f_delete_mark,0)=0", (code,))
             if exist:
                 skipped += 1
-                self.log('  [跳过] 字典分类「%s」已存在（按分类编码判重）' % code)
                 continue
             tid = SNOW.next()
             self.db.insert('base_dictionary_type', {
@@ -607,7 +700,7 @@ class Importer:
                 'f_type': 1,
                 'f_enabled_mark': 1,
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_tenant_id': TENANT,
             })
             self.dicts.types[code.lower()] = {'id': tid, 'code': code, 'name': name}
@@ -648,7 +741,6 @@ class Importer:
             items = self.dicts.items(type_code)
             if any(norm_name(x['name']) == norm_name(name) for x in items):
                 skipped += 1
-                self.log('  [跳过] 字典值「%s」（%s）已存在' % (name, type_code))
                 continue
             if not code:
                 errors.append('%s 缺「字典值编码」（f_en_code 必填）' % name)
@@ -668,7 +760,7 @@ class Importer:
                 'f_dictionary_type_code': type_code,
                 'f_is_edit': '0',
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_tenant_id': TENANT,
             })
             self.dicts.data.setdefault(t['id'], []).append(
@@ -695,7 +787,6 @@ class Importer:
                 continue
             if name in self.factory_ids:
                 skipped += 1
-                self.log('  [跳过] 制造厂商「%s」已存在（按厂商名称判重）' % name)
                 continue
             code = sh.get(row, '厂商编码')
             if not code:
@@ -748,7 +839,6 @@ class Importer:
                 continue
             if name in self.eq_type_ids:
                 skipped += 1
-                self.log('  [跳过] 设备型号「%s」已存在（按型号名称判重）' % name)
                 continue
             if not code:
                 errors.append('%s 缺「型号编码」（f_equip_type 必填）' % name)
@@ -802,7 +892,6 @@ class Importer:
             old = [x for x in self.dicts.items(type_code) if norm_name(x['name']) == norm_name(name)]
             if old:
                 skipped += 1
-                self.log('  [跳过] %s「%s」已存在（库中编码 %s）' % (sheet_name, name, old[0]['code'] or '空'))
                 if code and old[0]['code'] != code:
                     warns.append('%s 已存在，库中编码 %s 与表中 %s 不一致（未改）'
                                  % (name, old[0]['code'], code))
@@ -829,7 +918,7 @@ class Importer:
                 'f_dictionary_type_code': type_code,
                 'f_is_edit': '0',
                 'f_sort_code': sort,
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_tenant_id': TENANT,
             })
             self.dicts.data.setdefault(t['id'], []).append({'code': code, 'name': name, 'py': py})
@@ -859,7 +948,6 @@ class Importer:
                 continue
             if any(name_matches(name, e) for e in existing):
                 skipped += 1
-                self.log('  [跳过] 抗凝剂「%s」已存在' % name)
                 continue
             anti = sh.get(row, '抗凝剂类型')
             anti_code = self.dicts.code_by_name('ANTI_TYPE', anti) if anti else ''
@@ -882,7 +970,7 @@ class Importer:
                 'f_is_default': '0',
                 'f_beforeorafter': '0',
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_tenant_id': TENANT,
             })
             existing.append(name)
@@ -913,7 +1001,6 @@ class Importer:
                     if name_matches(name, nm):
                         self.vas_codes[nm] = code
                 skipped += 1
-                self.log('  [跳过] 血管通路「%s」已存在（库中代码 %s）' % (name, hit[0]))
                 continue
             code = sh.get(row, '通路代码')
             meta = VAS_MAP.get(name)
@@ -945,7 +1032,7 @@ class Importer:
                 'f_vas_type': vas_type,
                 'f_is_default': '0',
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_creator_time': dt.datetime.now(),
                 'f_tenant_id': TENANT,
             })
@@ -971,7 +1058,6 @@ class Importer:
                 continue
             if any(name_matches(name, e) for e in existing):
                 skipped += 1
-                self.log('  [跳过] 透析液「%s」已存在' % name)
                 continue
             seq += 1
             code = sh.get(row, '透析液代码') or 'DYL%02d' % seq
@@ -1013,7 +1099,6 @@ class Importer:
                 continue
             if any(name_matches(name, e) for e in existing):
                 skipped += 1
-                self.log('  [跳过] 透析滤器「%s」已存在' % name)
                 continue
             seq += 1
             attr_name = sh.get(row, '类型')
@@ -1033,7 +1118,7 @@ class Importer:
                 'f_system_type': SYSTEM_TYPE,
                 'f_enabled_mark': 1,
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or seq),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_creator_time': dt.datetime.now(),
                 'f_tenant_id': TENANT,
             })
@@ -1063,12 +1148,10 @@ class Importer:
             if code and code.lower() in existing:
                 self.sched_codes[name] = existing[code.lower()]
                 skipped += 1
-                self.log('  [跳过] 班次「%s」已存在（代码 %s，按班次代码判重）' % (name, code))
                 continue
             hit = next((r for n, r in by_name.items() if name_matches(name, n)), None)
             if hit:
                 skipped += 1
-                self.log('  [跳过] 班次「%s」已存在（库中同名班次，代码 %s）' % (name, hit[0]))
                 try:
                     st, sp = to_time(row.get('开始时间')), to_time(row.get('结束时间'))
                 except ValueError:
@@ -1096,10 +1179,10 @@ class Importer:
                 'f_schedule_spec': sh.get(row, '班次简称') or name[:1],
                 'f_start_time': start,
                 'f_stop_time': stop,
-                'f_hosptial_area': HOSPITAL_AREA,
+                'f_hosptial_area': self.resolve_area(sh, row, warns, name),
                 'f_chedule_remark': sh.get(row, '备注'),
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_tenant_id': TENANT,
             })
             self.sched_codes[name] = code
@@ -1108,12 +1191,90 @@ class Importer:
         self.rep.add('班次', added, skipped, warns, errors)
 
     # ---------------- 8. 治疗室 ----------------
+    # 传染病列（CD_DIAGNOSIS：乙肝01/丙肝02/梅毒03/艾滋04）：名称或编码多选，逗号/顿号分隔；
+    # 写 f_cd_diagnosis（字典编码逗号分隔），并联动 f_cd_flag='1'
+    # （与页面保存同口径：f_cd_flag 不为 1 时后端会清空 f_cd_diagnosis）
+    CD_SEP = re.compile(r'[,，、;；/\s]+')
+
+    def resolve_cd_diagnosis(self, raw: str, warns: list, row_no: int) -> str:
+        raw = (raw or '').strip()
+        if not raw:
+            return ''
+        items = self.dicts.items('CD_DIAGNOSIS')
+        codes = []
+        for token in self.CD_SEP.split(raw):
+            if not token:
+                continue
+            code = self.dicts.code_by_name('CD_DIAGNOSIS', token)
+            if not code and any(it['code'] == token for it in items):
+                code = token  # 直接填字典编码（如 01）也接受
+            if code:
+                if code not in codes:
+                    codes.append(code)
+            else:
+                warns.append('第%d行 传染病「%s」不在字典CD_DIAGNOSIS，已忽略'
+                             % (row_no, token))
+        return ','.join(codes)
+
+    # ---------------- 8. 病区（hdms_dict_ward） ----------------
+    # 病区已独立成表（后端 BedRoomInfoServiceImpl：f_treat_area 存病区ID，翻译走表不走字典）
+    def imp_ward(self):
+        sh = self.sheet('病区')
+        if not sh:
+            self.rep.add('病区', errors=['sheet 缺失'])
+            return
+        added = skipped = 0
+        warns, errors = [], []
+        for fid, name in self.db.all(
+                "SELECT f_id, f_ward_name FROM hdms_dict_ward "
+                "WHERE f_tenant_id=%s AND IFNULL(f_delete_mark,0)=0", (TENANT,)):
+            self.ward_ids[name] = fid
+        for row in sh.rows:
+            name = sh.get(row, '病区名称')
+            if not name:
+                continue
+            if name in self.ward_ids:
+                skipped += 1
+                continue
+            area = self.resolve_area(sh, row, warns, name)
+            fid = SNOW.next()
+            self.db.insert('hdms_dict_ward', {
+                'f_id': fid,
+                'f_ward_code': sh.get(row, '病区编码') or 'W%02d' % (len(self.ward_ids) + 1),
+                'f_ward_name': name,
+                'f_hosptial_area': area,
+                'f_name_pycode': pycode(name),
+                'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
+                'f_description': sh.get(row, '备注') or None,
+                'f_delete_mark': 0,
+                'f_creator_time': dt.datetime.now(),
+                'f_tenant_id': TENANT,
+            })
+            self.ward_ids[name] = fid
+            added += 1
+        self.rep.add('病区', added, skipped, warns, errors)
+
+    def _ward_id(self, sh, row, warns, label: str):
+        """治疗室「病区」列（病区名称）→ hdms_dict_ward.f_id；留空返回 None 不覆盖。"""
+        raw = (sh.get(row, '病区') or '').strip()
+        if not raw:
+            return None
+        if not self.ward_ids:
+            for fid, name in self.db.all(
+                    "SELECT f_id, f_ward_name FROM hdms_dict_ward "
+                    "WHERE f_tenant_id=%s AND IFNULL(f_delete_mark,0)=0", (TENANT,)):
+                self.ward_ids[name] = fid
+        if raw not in self.ward_ids:
+            warns.append('%s 的病区「%s」不在「病区」表里，f_treat_area 保持原值' % (label, raw))
+            return None
+        return self.ward_ids[raw]
+
     def imp_room(self):
         sh = self.sheet('治疗室')
         if not sh:
             self.rep.add('治疗室', errors=['sheet 缺失'])
             return
-        added = skipped = 0
+        added = skipped = updated = 0
         warns, errors = [], []
         for code, name in self.db.all(
                 "SELECT f_id, f_room_name FROM hdms_bed_room_info WHERE f_tenant_id=%s "
@@ -1121,33 +1282,57 @@ class Importer:
             self.room_ids[name] = code
         idx = 0
         for row in sh.rows:
+            row_no = row.get('__row__', 0)
             name = sh.get(row, '治疗室名称')
             if not name:
                 continue
+            cd = self.resolve_cd_diagnosis(sh.get(row, '传染病'), warns, row_no)
+            ward_id = self._ward_id(sh, row, warns, name)
+            area = self.resolve_area(sh, row, warns, name)
+            room_x = int(re.sub(r'\D', '', sh.get(row, '一排床数')) or 0) or None
+            room_y = int(re.sub(r'\D', '', sh.get(row, '排数')) or 0) or None
             if name in self.room_ids:
-                skipped += 1
-                self.log('  [跳过] 治疗室「%s」已存在' % name)
+                # 已存在：以模板为准维护传染病（选了置标识，没选清标识=非传染病房间）、
+                # 病区（f_treat_area 存 hdms_dict_ward.f_id）、容纳床数（f_room_x/f_room_y）、院区
+                upd = {'f_hosptial_area': area}
+                if cd:
+                    upd['f_cd_diagnosis'] = cd
+                    upd['f_cd_flag'] = '1'
+                else:
+                    upd['f_cd_diagnosis'] = None
+                    upd['f_cd_flag'] = '0'
+                if ward_id:
+                    upd['f_treat_area'] = ward_id
+                if room_x:
+                    upd['f_room_x'] = room_x
+                if room_y:
+                    upd['f_room_y'] = room_y
+                self.db.update('hdms_bed_room_info', upd, 'f_id=%s', (self.room_ids[name],))
+                updated += 1
                 continue
             fid = SNOW.next()
             self.db.insert('hdms_bed_room_info', {
                 'f_id': fid,
                 'f_room_name': name,
-                'f_treat_area': TREAT_AREA,
-                'f_hosptial_area': HOSPITAL_AREA,
+                'f_treat_area': ward_id,
+                'f_hosptial_area': area,
                 'f_color': ROOM_COLORS[idx % len(ROOM_COLORS)],
                 'f_description': sh.get(row, '备注'),
                 'f_system_type': SYSTEM_TYPE,
-                'f_name_pycode': '',
+                'f_name_pycode': pycode(name),
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or (idx + 1)),
-                'f_cd_flag': '0',
-                'f_delete_mark': None,
+                'f_room_x': room_x,
+                'f_room_y': room_y,
+                'f_cd_flag': '1' if cd else '0',
+                'f_cd_diagnosis': cd or None,
+                'f_delete_mark': 0,
                 'f_creator_time': dt.datetime.now(),
                 'f_tenant_id': TENANT,
             })
             self.room_ids[name] = fid
             idx += 1
             added += 1
-        self.rep.add('治疗室', added, skipped, warns, errors)
+        self.rep.add('治疗室', added, skipped, warns, errors, updated)
 
     # ---------------- 9. 治疗区域（床位分组） ----------------
     def imp_group(self):
@@ -1168,17 +1353,17 @@ class Importer:
                 continue
             if name in self.group_ids:
                 skipped += 1
-                self.log('  [跳过] 治疗区域「%s」已存在' % name)
                 continue
+            area = self.resolve_area(sh, row, warns, name)
             fid = SNOW.next()
             self.db.insert('hdms_bed_group_info', {
                 'f_id': fid,
                 'f_group_name': name,
-                'f_hosptial_area': HOSPITAL_AREA,
+                'f_hosptial_area': area,
                 'f_description': sh.get(row, '备注'),
                 'f_color': ROOM_COLORS[(idx + 3) % len(ROOM_COLORS)],
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or (idx + 1)),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_tenant_id': TENANT,
             })
             self.group_ids[name] = fid
@@ -1220,7 +1405,6 @@ class Importer:
                 continue
             if (rname, bname) in exist:
                 skipped += 1
-                self.log('  [跳过] 床位「%s」（%s）已存在' % (bname, rname))
                 continue
             room_id = self.room_ids.get(rname)
             if not room_id:
@@ -1242,16 +1426,19 @@ class Importer:
             m = re.search(r'(\d+)', bname)
             if bname in other_rooms and rname not in other_rooms[bname]:
                 clash += 1
+            # 排序：优先「排列顺序」列；未填时按床号数字兜底（原口径），保证显示顺序与模板一致
+            sort_raw = int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0)
+            area = self.resolve_area(sh, row, warns, bname)
             fid = SNOW.next()
             self.db.insert('hdms_bed_device_info', {
                 'f_id': fid,
                 'f_room_id': room_id,
                 'f_bed_name': bname,
-                'f_hosptial_area': HOSPITAL_AREA,
+                'f_hosptial_area': area,
                 'f_group_id': gid,
-                'f_name_pycode': '',
-                'f_sort_code': int(m.group(1)) if m else 0,
-                'f_delete_mark': None,
+                'f_name_pycode': pycode(bname),
+                'f_sort_code': sort_raw or (int(m.group(1)) if m else 0),
+                'f_delete_mark': 0,
                 'f_creator_time': dt.datetime.now(),
                 'f_tenant_id': TENANT,
             })
@@ -1306,7 +1493,6 @@ class Importer:
                 code = m_code.group(1) if m_code else (re.sub(r'\D', '', sh.get(row, '排列顺序')) or '')
             if code and code.lower() in existing:
                 skipped += 1
-                self.log('  [跳过] 透析机「%s」已存在（设备编号 %s，按编号判重）' % (name, code))
                 continue
             need_suffix = name_freq.get(norm_name(name), 1) > 1 or norm_name(name) in used_names
             equip_name = '%s-%s' % (name, code) if (need_suffix and code) else name
@@ -1356,10 +1542,10 @@ class Importer:
                 'f_factory_id': fac_id,
                 'f_eq_state': state_code,
                 'f_is_left': left,
-                'f_hosptial_area': HOSPITAL_AREA,
-                'f_name_pycode': '',
+                'f_hosptial_area': self.resolve_area(sh, row, warns, name),
+                'f_name_pycode': pycode(name),
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
                 'f_creator_time': dt.datetime.now(),
                 'f_tenant_id': TENANT,
             })
@@ -1453,7 +1639,7 @@ class Importer:
         if not bid:
             warns.append('设备 %s 要绑的床位「%s」不存在，请先导入床位' % (code, bed_name))
             return False
-        self.db.execute(
+        self.db.cur.execute(
             "UPDATE hdms_bed_device_info SET f_docu_id=%s WHERE f_id=%s", (eqid, bid))
         return True
 
@@ -1465,10 +1651,11 @@ class Importer:
             return
         added = skipped = 0
         warns, errors = [], []
-        # 角色
-        for fid, code in self.db.all(
-                "SELECT f_id, f_en_code FROM base_role WHERE IFNULL(f_delete_mark,0)=0"):
+        # 角色：编码、名称都可匹配（模板「角色」列填 医生/护士 或 zzys/hs）
+        for fid, code, rname in self.db.all(
+                "SELECT f_id, f_en_code, f_full_name FROM base_role WHERE IFNULL(f_delete_mark,0)=0"):
             self.role_ids[(code or '').lower()] = fid
+            self.role_ids[(rname or '').lower()] = fid
         existing = {(r[0] or '').lower() for r in self.db.all(
             "SELECT f_account FROM base_user WHERE IFNULL(f_delete_mark,0)=0")}
         for row in sh.rows:
@@ -1488,18 +1675,42 @@ class Importer:
                     role_code = 'hs' if jc.startswith('2') else 'zzys'
                 else:
                     warns.append('%s 的职务「%s」没匹配到字典，职务留空' % (name, job))
-            role_id = self.role_ids.get(role_code or '') or ROLE_FALLBACK.get(role_code or '', '')
+            # 「角色」列优先：模板填角色名（医生/护士）或角色编码（zzys/hs），
+            # 填了就覆盖按职务推断的结果；不填保持职务映射
+            role_raw = (sh.get(row, '角色') or '').strip()
+            if role_raw:
+                rid = self.role_ids.get(role_raw.lower())
+                if rid:
+                    role_id = rid
+                else:
+                    warns.append('%s 的角色「%s」不在系统角色表（base_role：医生/护士），'
+                                 '改按职务推断' % (name, role_raw))
+                    role_id = (self.role_ids.get(role_code or '')
+                               or ROLE_FALLBACK.get(role_code or '', ''))
+            else:
+                role_id = (self.role_ids.get(role_code or '')
+                           or ROLE_FALLBACK.get(role_code or '', ''))
             if not role_id:
                 warns.append('%s 没匹配到角色，f_role_id 留空（该账号登录后无菜单权限）' % name)
-            dept = sh.get(row, '科室') or None
+            # 科室：模板填名称（内科/透析科…），库里 f_dept 存 DEPT_ID 字典编码
+            dept_raw = (sh.get(row, '科室') or '').strip()
+            dept = None
+            if dept_raw:
+                dept = self.dicts.code_by_name('DEPT_ID', dept_raw)
+                if not dept:
+                    dept = dept_raw     # 填的已是编码或库里没有的，原样写
+                    warns.append('%s 的科室「%s」没匹配到 DEPT_ID 字典编码，按原值写入'
+                                 % (name, dept_raw))
             plain = sh.get(row, '初始密码') or DEFAULT_USER_PASSWORD
             secret = SNOW.next()
             emp = sh.get(row, '工号')
             if emp and len(emp) > 5:
                 errors.append('%s 的工号「%s」超过 5 位（f_employee_id 限长）' % (name, emp))
                 continue
+            area = self.resolve_area(sh, row, warns, name)
+            uid = SNOW.next()
             self.db.insert('base_user', {
-                'f_id': SNOW.next(),
+                'f_id': uid,
                 'f_account': account,
                 'f_real_name': name,
                 'f_quick_query': '',
@@ -1512,8 +1723,21 @@ class Importer:
                 'f_secretkey': secret,
                 'f_enabled_mark': 1,
                 'f_lock_mark': 0,
+                'f_is_administrator': 0,
                 'f_sort_code': int(re.sub(r'\D', '', sh.get(row, '排列顺序')) or 0),
-                'f_delete_mark': None,
+                'f_delete_mark': 0,
+                'f_creator_time': dt.datetime.now(),
+                'f_tenant_id': TENANT,
+            })
+            # 用户 ↔ 院区绑定：base_user_relation（object_type=HOSPTIAL_AREA）。
+            # 缺这行数据登录后看不到任何院区数据（等于“院区未导入无法登录”的根因）。
+            self.db.insert('base_user_relation', {
+                'f_id': SNOW.next(),
+                'f_user_id': uid,
+                'f_object_type': 'HOSPTIAL_AREA',
+                'f_object_id': area,
+                'f_sort_code': 0,
+                'f_delete_mark': 0,
                 'f_creator_time': dt.datetime.now(),
                 'f_tenant_id': TENANT,
             })
@@ -1568,7 +1792,6 @@ class Importer:
                 if old:
                     self.patient_ids[name] = old[0]
                     skipped += 1
-                    self.log('  [跳过] 患者「%s」已存在（证件号 %s 相同，复用库中记录）' % (name, idno))
                     continue
             birthday, sex_from_id = parse_id_card(idno)
             bday_cell = sh.get(row, '生日')
@@ -1610,6 +1833,13 @@ class Importer:
             if code.isdigit():
                 seq = max(seq, int(code))
             fid = SNOW.next()
+            row_no = row.get('__row__', 0)
+            # 诊断：模板填 ICD 编码或名称（如 慢性肾脏病5期），按 hdms_dict_icd10_diag 换编码，
+            # 保证与系统「诊断维护」创建的口径一致；缺列/匹配不到用默认（字典内存在的编码）
+            diag = self.resolve_icd(sh.get(row, '诊断'), warns, name)
+            # 传染病：名称/编码多选（乙肝,丙肝），同治疗室口径 → f_cd_diagnosis + f_cd_flag
+            cd = self.resolve_cd_diagnosis(sh.get(row, '传染病名称'), warns, row_no)
+            area = self.resolve_area(sh, row, warns, name)
             pdata = {
                 'f_id': fid,
                 'f_patient_code': code,
@@ -1627,16 +1857,18 @@ class Importer:
                 'f_age': calc_age(birthday),
                 'f_marital_status': marital or None,
                 'f_citizenship': 'CN',
+                'f_name_pycode': pycode(name),
                 'f_payment_mode': payment or None,
                 'f_blood_type': blood or None,
                 'f_tel': sh.get(row, '联系电话') or None,
                 'f_treat_state': state or '1',
                 'f_first_treat_mode': '',
-                'f_diagnosis': DEFAULT_PATIENT_DIAGNOSIS,
-                'f_cd_flag': '0',
+                'f_diagnosis': diag,
+                'f_cd_flag': '1' if cd else '0',
+                'f_cd_diagnosis': cd or None,
                 'f_high_risk': '0',
                 'f_temp_patient': '0',
-                'f_hosptial_area': HOSPITAL_AREA,
+                'f_hosptial_area': area,
                 'f_system_type': SYSTEM_TYPE,
                 'f_sort_code': seq,
                 'f_creator_time': dt.datetime.now(),
@@ -1649,7 +1881,20 @@ class Importer:
             self.db.insert('hdms_patient_info', pdata)
             self.patient_ids[name] = fid
             added += 1
-            # 血管通路
+            # 转归记录：初次导入默认建一条（hdms_cnrds_vest，质控「转归情况」页签同源），
+            # 否则质控提取/患者状态页无数据。转归日期=导入当天，季度按当天推算。
+            self.db.insert('hdms_cnrds_vest', {
+                'f_id': SNOW.next(),
+                'f_patient_id': fid,
+                'f_quarter': current_quarter(),
+                'f_treat_state': DEFAULT_VEST_STATE,
+                'f_record_date': dt.date.today().strftime('%Y-%m-%d'),
+                'f_state': '0',
+                'f_hosptial_area': area,
+                'f_creator_time': dt.datetime.now(),
+                'f_tenant_id': TENANT,
+            })
+            # 血管通路：f_start_date 用模板「做瘘时间」（通路建立日期），留空才用当天
             vas_name = sh.get(row, '血管通路名称') or sh.get(row, '通路位置')
             if vas_name:
                 code = self._resolve_vas_code(vas_name)
@@ -1657,13 +1902,21 @@ class Importer:
                     warns.append('%s 的通路「%s」在血管通路类型里找不到，未建通路记录'
                                  % (name, vas_name))
                 else:
+                    fistula_date = ''
+                    fistula_raw = sh.get(row, '做瘘时间')
+                    if fistula_raw:
+                        try:
+                            fistula_date = to_date(fistula_raw)
+                        except ValueError:
+                            warns.append('%s 的做瘘时间「%s」无法解析（要 yyyy-mm-dd），'
+                                         '通路建立日期暂用导入当天' % (name, fistula_raw))
                     self.db.insert('hdms_patient_vas_access', {
                         'f_id': SNOW.next(),
                         'f_patient_id': fid,
                         'f_vas_code': code,
                         'f_fistula_position': DEFAULT_VAS_POSITION,
                         'f_fistula_location': DEFAULT_VAS_LOCATION,
-                        'f_start_date': dt.date.today().strftime('%Y-%m-%d'),
+                        'f_start_date': fistula_date or dt.date.today().strftime('%Y-%m-%d'),
                         'f_stop_flag': '0',
                         'f_coexist': '',
                         'f_creator_time': dt.datetime.now(),
@@ -1691,6 +1944,7 @@ class Importer:
                     })
         self.rep.add('患者-基本信息', added, skipped, warns, errors)
 
+    # ---------------- 14/15/16. 空表 ----------------
     # ---------------- 18. 患者-治疗方案 ----------------
     def imp_treat_plan(self):
         sh = self.sheet('患者-治疗方案')
@@ -1747,13 +2001,12 @@ class Importer:
             if old:
                 self.plan_meta[(pname, plan_name)] = (old, cycle, number)
                 skipped += 1
-                self.log('  [跳过] 治疗方案「%s / %s」已存在（按患者+计划名称判重）' % (pname, plan_name))
                 continue
             fid = SNOW.next()
             self.db.insert('hdms_treat_plan', {
                 'f_id': fid,
                 'f_patient_id': pid,
-                'f_hosptial_area': HOSPITAL_AREA,
+                'f_hosptial_area': self.resolve_area(sh, row, warns, '%s / %s' % (pname, plan_name)),
                 'f_plan_name': plan_name,
                 'f_cycle': cycle,
                 'f_number': number,
@@ -1771,7 +2024,153 @@ class Importer:
             added += 1
         self.rep.add('患者-治疗方案', added, skipped, warns, errors)
 
-    # ---------------- 19. 患者排班表 ----------------
+    # ---------------- 20. 患者-干体重 ----------------
+    def imp_dryweight(self):
+        sh = self.sheet('患者-干体重')
+        if not sh:
+            self.rep.add('患者-干体重', errors=['sheet 缺失'])
+            return
+        added = skipped = 0
+        warns, errors = [], []
+        for row in sh.rows:
+            rn = row.get('__row__')
+            pname = sh.get(row, '患者姓名')
+            if not pname:
+                continue
+            pid = self._patient_id(pname)
+            if not pid:
+                errors.append('第 %s 行：患者「%s」在库中不存在或重名，请先导入「患者-基本信息」'
+                              % (rn, pname))
+                continue
+            raw = (sh.get(row, '干体重(kg)') or '').strip()
+            try:
+                weight = float(re.sub(r'[^\d.]', '', raw) or 0)
+            except ValueError:
+                weight = 0
+            if weight <= 0 or weight > 300:
+                errors.append('第 %s 行 %s：干体重「%s」不是有效数值（kg）' % (rn, pname, raw))
+                continue
+            est = ''
+            try:
+                est = to_date(row.get('评估日期'))
+            except ValueError:
+                errors.append('第 %s 行 %s：评估日期无法解析' % (rn, pname))
+                continue
+            if not est:
+                est = dt.date.today().strftime('%Y-%m-%d')
+            # 幂等：同患者同评估日期已存在则跳过
+            old = self.db.one(
+                "SELECT f_id FROM hdms_patient_dryweight WHERE f_patient_id=%s "
+                "AND DATE(f_estimate_date)=%s AND f_tenant_id=%s LIMIT 1",
+                (pid, est, TENANT))
+            if old:
+                skipped += 1
+                continue
+            self.db.insert('hdms_patient_dryweight', {
+                'f_id': SNOW.next(),
+                'f_patient_id': pid,
+                'f_dryweight': weight,
+                'f_estimate_date': est,
+                'f_creator_time': dt.datetime.now(),
+                'f_tenant_id': TENANT,
+            })
+            added += 1
+        self.rep.add('患者-干体重', added, skipped, warns, errors)
+
+    # ---------------- 21. 患者-长期透析方案 ----------------
+    # 字段口径与患者管理「长期透析方案」页签一致：
+    #   f_anticoagulant=hdms_dict_anticoagulant.f_id（前端下拉 value 取 drugId||id）；
+    #   f_dialyzate=hdms_dict_dialyzate.f_dialyzate_code；f_treat_mode=治疗模式编码逗号分隔
+    def imp_long_treatment(self):
+        sh = self.sheet('患者-长期透析方案')
+        if not sh:
+            self.rep.add('患者-长期透析方案', errors=['sheet 缺失'])
+            return
+        added = skipped = 0
+        warns, errors = [], []
+        if not self.anticoag_ids:
+            for fid, name in self.db.all(
+                    "SELECT f_id, f_name FROM hdms_dict_anticoagulant "
+                    "WHERE f_tenant_id=%s AND IFNULL(f_delete_mark,0)=0", (TENANT,)):
+                self.anticoag_ids[name] = fid
+        if not self.dialyzate_codes:
+            # hdms_dict_dialyzate 没有删除标记列
+            for code, name in self.db.all(
+                    "SELECT f_dialyzate_code, f_dialyzate_name FROM hdms_dict_dialyzate "
+                    "WHERE f_tenant_id=%s", (TENANT,)):
+                if name:
+                    self.dialyzate_codes[name] = code
+                if code:
+                    self.dialyzate_codes.setdefault(code, code)   # 编码直填也接受
+        for row in sh.rows:
+            rn = row.get('__row__')
+            pname = sh.get(row, '患者姓名')
+            if not pname:
+                continue
+            pid = self._patient_id(pname)
+            if not pid:
+                errors.append('第 %s 行：患者「%s」在库中不存在或重名，请先导入「患者-基本信息」'
+                              % (rn, pname))
+                continue
+            # 幂等：每个患者只保留一条有效长期方案（页面同口径）；该表无删除标记列
+            old = self.db.one(
+                "SELECT f_id FROM hdms_patient_long_treatment WHERE f_patient_id=%s "
+                "AND IFNULL(f_is_valid,'1')='1' AND f_tenant_id=%s LIMIT 1", (pid, TENANT))
+            if old:
+                skipped += 1
+                continue
+            anti_name = (sh.get(row, '抗凝剂') or '').strip()
+            anti_id = self.anticoag_ids.get(anti_name)
+            if anti_name and not anti_id:
+                # 名称包含匹配（如填「低分子肝素钠」命中「低分子肝素钙」之外的标准名）
+                for nm, aid in self.anticoag_ids.items():
+                    if anti_name in nm or nm in anti_name:
+                        anti_id = aid
+                        break
+            if not anti_id:
+                errors.append('第 %s 行 %s：抗凝剂「%s」不在「抗凝剂种类」表里'
+                              % (rn, pname, anti_name or '空'))
+                continue
+            dial_code = ''
+            dial_name = (sh.get(row, '透析液') or '').strip()
+            if dial_name:
+                dial_code = self.dialyzate_codes.get(dial_name) or ''
+                if not dial_code:
+                    warns.append('第 %s 行 %s：透析液「%s」不在「透析液」表里，f_dialyzate 留空'
+                                 % (rn, pname, dial_name))
+            # 治疗模式：名称逗号分隔 → TREAT_MODE 字典编码逗号分隔
+            modes = []
+            for token in re.split(r'[,，、;；/\s]+', sh.get(row, '治疗模式') or ''):
+                if not token:
+                    continue
+                mc = self.dicts.code_by_name('TREAT_MODE', token)
+                modes.append(mc or token)
+            treat_time = None
+            time_raw = (sh.get(row, '治疗时长(分钟)') or '').strip()
+            if time_raw:
+                mins = re.sub(r'\D', '', time_raw)
+                if mins:
+                    treat_time = '%02d:%02d:00' % (int(mins) // 60, int(mins) % 60)
+            num = lambda col: (re.sub(r'[^\d.]', '', (sh.get(row, col) or '').strip()) or None)
+            self.db.insert('hdms_patient_long_treatment', {
+                'f_id': SNOW.next(),
+                'f_patient_id': pid,
+                'f_anticoagulant': anti_id,
+                'f_firstvolume': num('首剂'),
+                'f_appendvolume': num('追加量'),
+                'f_blood_flow_value': num('血流量(ml/min)'),
+                'f_treat_time': treat_time,
+                'f_dialyzate': dial_code or None,
+                'f_dialyzate_flow': num('透析液流速(ml/min)'),
+                'f_treat_mode': ','.join(modes) if modes else None,
+                'f_is_valid': '1',
+                'f_creator_time': dt.datetime.now(),
+                'f_tenant_id': TENANT,
+            })
+            added += 1
+        self.rep.add('患者-长期透析方案', added, skipped, warns, errors)
+
+    # ---------------- 22. 患者排班表 ----------------
     def _load_schedule_refs(self):
         """排班要用的名称→主键/编码，整批查一次。"""
         if not self.sched_codes:
@@ -1791,11 +2190,19 @@ class Importer:
                     "WHERE IFNULL(b.f_delete_mark,0)=0 AND b.f_tenant_id=%s", (TENANT,)):
                 self.bed_ids.setdefault(bname, fid)
                 self.bed_room[bname] = rname or ''
+        # 耗材字典：业务表 hdms_treat_plan_schedule.f_dialysis_filter(2) 只允许存主键 f_id
+        # （后端 ExpInfoResolver 严格按 f_id 解析，编码 / 名称一律当脏值置空），
+        # 所以这里必须把模板里的「名称」归一化成 f_id，不能写 f_exp_code。
         exp = {}
-        for code, name, attr in self.db.all(
-                "SELECT f_exp_code, f_exp_name, f_exp_attr FROM hdms_dict_exp_info "
-                "WHERE f_tenant_id=%s AND IFNULL(f_delete_mark,0)=0", (TENANT,)):
-            exp.setdefault(name, (code, attr or ''))
+        exp_code = {}
+        for fid, code, name, attr in self.db.all(
+                "SELECT f_id, f_exp_code, f_exp_name, f_exp_attr FROM hdms_dict_exp_info "
+                "WHERE f_tenant_id=%s AND IFNULL(f_delete_mark,0)=0 "
+                "ORDER BY f_id", (TENANT,)):
+            if name:
+                exp.setdefault(name.strip(), (fid, attr or ''))
+            if code:
+                exp_code.setdefault(code.strip(), (fid, attr or ''))
         mode_code = {}
         mode_sh = self.sheet('治疗模式')
         if mode_sh:
@@ -1809,7 +2216,7 @@ class Importer:
                     "SELECT f_en_code, f_full_name FROM base_dictionary_data "
                     "WHERE f_dictionary_type_code='TREAT_MODE' AND f_tenant_id=%s", (TENANT,)):
                 mode_code[name] = code
-        return exp, mode_code
+        return exp, exp_code, mode_code
 
     def imp_plan_schedule(self):
         sh = self.sheet('患者排班表')
@@ -1818,7 +2225,22 @@ class Importer:
             return
         added = skipped = 0
         warns, errors = [], []
-        exp, mode_code = self._load_schedule_refs()
+        # 存量修复：f_dialysis_filter(2) 若存的是耗材「编码」（f_exp_code，如 '11224'），
+        # 前端排班格与预约生成按主键 f_id 解析，会把滤器显示错/显示空。
+        # 值能按编码命中字典、且不是任何行主键的，统一归一化为 f_id（幂等，可重复执行）。
+        for col in ('f_dialysis_filter', 'f_dialysis_filter2'):
+            self.db.cur.execute(
+                "UPDATE hdms_treat_plan_schedule s "
+                "JOIN hdms_dict_exp_info e ON e.f_exp_code=s.`%s` "
+                "  AND e.f_tenant_id=%%s AND IFNULL(e.f_delete_mark,0)=0 "
+                "SET s.`%s`=e.f_id "
+                "WHERE s.f_tenant_id=%%s AND IFNULL(s.`%s`,'')<>'' "
+                "AND NOT EXISTS (SELECT 1 FROM hdms_dict_exp_info x WHERE x.f_id=s.`%s`)"
+                % (col, col, col, col), (TENANT, TENANT))
+            n = self.db.cur.rowcount
+            if n:
+                warns.append('存量修复：%d 条排班的 %s 原存耗材编码，已归一化为字典主键 f_id' % (n, col))
+        exp, exp_code, mode_code = self._load_schedule_refs()
         if not self.plan_meta:
             for pid, pname, pplan, cyc, num in self.db.all(
                     "SELECT t.f_id, p.f_name, t.f_plan_name, t.f_cycle, t.f_number "
@@ -1895,13 +2317,15 @@ class Importer:
             for col, want, label in (('透析器', '01', '透析器'), ('灌流器', '02', '灌流器')):
                 fname = sh.get(row, col)
                 if not fname:
-                    filters.append('')
+                    filters.append(None)
                     continue
-                hit = exp.get(fname)
+                # 模板里填「耗材名称」；为兼容现场直接填编码，名称未命中时再按编码查。
+                # 命中的 hit[0] 是 hdms_dict_exp_info.f_id —— 业务表只认主键。
+                hit = exp.get(fname.strip()) or exp_code.get(fname.strip())
                 if not hit:
                     errors.append('第 %s 行 %s：%s「%s」不在「透析滤器」表里'
                                   % (rn, tag, label, fname))
-                    filters.append('')
+                    filters.append(None)
                     continue
                 if hit[1] and hit[1] != want:
                     warns.append('第 %s 行 %s：%s列填的「%s」在滤器表里是 %s，类型不匹配'
@@ -1915,11 +2339,15 @@ class Importer:
                 "AND f_week_day=%s AND f_schedule_code=%s AND IFNULL(f_bed_id,'')=%s "
                 "AND f_tenant_id=%s LIMIT 1",
                 (plan_id, wnum, wday, scode, bed_id, TENANT))
+            if not old:
+                # 历史数据里同一槽位可能挂在别的 f_tenant_id 下（如 '0'），
+                # 只按本租户查会漏判，导致第二次导入插出重复排班，这里再兜一次。
+                old = self.db.scalar(
+                    "SELECT f_id FROM hdms_treat_plan_schedule WHERE f_plan_id=%s AND f_week_num=%s "
+                    "AND f_week_day=%s AND f_schedule_code=%s AND IFNULL(f_bed_id,'')=%s LIMIT 1",
+                    (plan_id, wnum, wday, scode, bed_id))
             if old:
                 skipped += 1
-                self.log('  [跳过] 排班「%s / %s」已存在（%d周 %s %s %s）'
-                         % (pname, plan_name, wnum, WEEK_NAME_BY_DAY.get(wday, wday), sc_name,
-                            bed_name or '未绑床'))
                 continue
 
             # 冲突：同床同班次同周次同星期
@@ -1981,7 +2409,7 @@ class Importer:
 
 
 # ============================================================================
-# 八、调度与入口
+# 八、主流程
 # ============================================================================
 
 DISPATCH = {
@@ -1996,6 +2424,7 @@ DISPATCH = {
     '透析液': 'imp_dialyzate',
     '透析滤器': 'imp_exp_info',
     '班次': 'imp_schedule',
+    '病区': 'imp_ward',
     '治疗室': 'imp_room',
     '治疗区域': 'imp_group',
     '床位': 'imp_bed',
@@ -2004,8 +2433,25 @@ DISPATCH = {
     '患者-基本信息': 'imp_patient',
     '套餐': 'imp_fee_tc',
     '患者-治疗方案': 'imp_treat_plan',
+    '患者-干体重': 'imp_dryweight',
+    '患者-长期透析方案': 'imp_long_treatment',
     '患者排班表': 'imp_plan_schedule',
 }
+
+# ============================================================================
+# 九、桌面工具入口（业务分组 / 连通性 / 模板解析 / 执行导入）
+# ============================================================================
+
+# 业务分组：界面按组勾选，可整组导入，也可单张表导入
+SHEET_GROUPS = [
+    {'id': 'dict',    'name': '基础字典',   'sheets': ['字典分类', '字典值', '治疗模式', '保险类型',
+                                                 '抗凝剂种类', '血管通路类型', '透析液', '透析滤器']},
+    {'id': 'device',  'name': '设备与床位', 'sheets': ['制造厂商', '设备型号', '班次', '病区', '治疗室',
+                                                 '治疗区域', '床位', '透析机']},
+    {'id': 'staff',   'name': '人员账号',   'sheets': ['人员']},
+    {'id': 'patient', 'name': '患者数据',   'sheets': ['患者-基本信息', '患者-治疗方案', '患者-干体重',
+                                                 '患者-长期透析方案', '患者排班表']},
+]
 
 
 def test_connection(host: str, port: int, user: str, password: str, database: str) -> dict:
@@ -2077,6 +2523,9 @@ def run_import(host: str, port: int, user: str, password: str, database: str,
     rep = Reporter()
     imp = Importer(db, book, rep, log=log)
 
+    log('── 存量修复：f_delete_mark NULL → 0（@TableLogic 查询不套 IFNULL，NULL 行页面上看不见）')
+    imp.repair_delete_marks()
+
     # 把写入型 SQL 实时输出到日志
     set_sql_listener(lambda rendered: log('  [SQL] %s' % rendered))
 
@@ -2095,8 +2544,8 @@ def run_import(host: str, port: int, user: str, password: str, database: str,
                     getattr(imp, fn)()
                 item = rep.items[-1] if rep.items and rep.items[-1]['name'] == name else None
                 if item:
-                    log('  ✓ %s（新增 %d，跳过已存在 %d，警告 %d，错误 %d）%s'
-                        % (name, item['added'], item['skipped'],
+                    log('  ✓ %s（新增 %d，更新 %d，跳过已存在 %d，警告 %d，错误 %d）%s'
+                        % (name, item['added'], item['updated'], item['skipped'],
                            len(item['warns']), len(item['errors']),
                            '—— 全部已存在，未执行写入 SQL' if item['added'] == 0 else ''))
                 else:
@@ -2112,16 +2561,16 @@ def run_import(host: str, port: int, user: str, password: str, database: str,
         db.finish(ok)
 
     log(rep.render())
-    ta, ts, tw, te = rep.summary()
+    ta, tu, ts, tw, te = rep.summary()
     if execute and ok:
-        log('已提交：新增 %d 条，跳过 %d 条（已存在）' % (ta, ts))
+        log('已提交：新增 %d 条，更新 %d 条，跳过 %d 条（已存在）' % (ta, tu, ts))
     elif not execute:
-        log('演练结束：预计新增 %d 条，跳过 %d 条；未写库。' % (ta, ts))
+        log('演练结束：预计新增 %d 条，更新 %d 条，跳过 %d 条；未写库。' % (ta, tu, ts))
     else:
         log('执行失败，已整体回滚，库未改动。')
     return {
         'ok': ok and te == 0,
         'committed': bool(execute and ok),
         'items': rep.items,
-        'totals': {'added': ta, 'skipped': ts, 'warnings': tw, 'errors': te},
+        'totals': {'added': ta, 'updated': tu, 'skipped': ts, 'warnings': tw, 'errors': te},
     }

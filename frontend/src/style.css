@@ -150,6 +150,20 @@ body { margin: 0; min-width: 320px; }
   background: #fdeaea; border: 1px solid #f3c4c4;
   border-radius: 10px; padding: 10px 14px;
 }
+.backend-retry-btn {
+  margin-left: 10px;
+  padding: 2px 12px;
+  border: 1px solid #d9534f;
+  border-radius: 6px;
+  background: #fff;
+  color: #d9534f;
+  cursor: pointer;
+  font-size: 12px;
+}
+.backend-retry-btn:hover {
+  background: #d9534f;
+  color: #fff;
+}
 
 /* ---------- 多步骤向导（铺满窗口，内容区内部滚动，导航固定底部） ---------- */
 .main-panels {

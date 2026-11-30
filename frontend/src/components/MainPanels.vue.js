@@ -1,6 +1,6 @@
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { activeDs, backendError, browseTemplate, canRun, clearAll, dbReady, doInspect, doRun, goToStep, groupChecked, groupPartial, groups, inspecting, isRunning, isStepDone, nextStep, pickTemplate, prevStep, sCurrentSheet, sDoneSheets, sError, sProgressPct, sRunning, sStage, sResult, sRunError, sRunStarted, sRunTotal, selectAll, selected, selectedCount, setTemplatePath, sheetRows, sheets, step, templates, toggleGroup, toggleSheet, totalRows, tplError, xlsxPath, } from "../store";
+import { activeDs, backendError, browseTemplate, canRun, clearAll, dbReady, doInspect, doRun, goToStep, groupChecked, groupPartial, groups, inspecting, isRunning, isStepDone, nextStep, pickTemplate, prevStep, retryBackend, sCurrentSheet, sDoneSheets, sError, sProgressPct, sRunning, sStage, sResult, sRunError, sRunStarted, sRunTotal, selectAll, selected, selectedCount, setTemplatePath, sheetRows, sheets, step, templates, toggleGroup, toggleSheet, totalRows, tplError, xlsxPath, } from "../store";
 const stepDefs = [
     { n: 1, name: "导入模板" },
     { n: 2, name: "选择导入内容" },
@@ -57,6 +57,12 @@ if (__VLS_ctx.backendError) {
         ...{ class: "error backend-error" },
     });
     (__VLS_ctx.backendError);
+    __VLS_asFunctionalElement(__VLS_intrinsicElements.button, __VLS_intrinsicElements.button)({
+        ...{ onClick: (__VLS_ctx.retryBackend) },
+        ...{ class: "backend-retry-btn" },
+        type: "button",
+        title: "立即重新连接后端",
+    });
     if (__VLS_ctx.backendError.includes('Not Found')) {
         __VLS_asFunctionalElement(__VLS_intrinsicElements.span, __VLS_intrinsicElements.span)({
             ...{ class: "hint" },
@@ -444,6 +450,7 @@ if (__VLS_ctx.step < 3) {
 /** @type {__VLS_StyleScopedClasses['main-panels']} */ ;
 /** @type {__VLS_StyleScopedClasses['error']} */ ;
 /** @type {__VLS_StyleScopedClasses['backend-error']} */ ;
+/** @type {__VLS_StyleScopedClasses['backend-retry-btn']} */ ;
 /** @type {__VLS_StyleScopedClasses['hint']} */ ;
 /** @type {__VLS_StyleScopedClasses['panel']} */ ;
 /** @type {__VLS_StyleScopedClasses['wizard-panel']} */ ;
@@ -546,6 +553,7 @@ const __VLS_self = (await import('vue')).defineComponent({
             nextStep: nextStep,
             pickTemplate: pickTemplate,
             prevStep: prevStep,
+            retryBackend: retryBackend,
             sCurrentSheet: sCurrentSheet,
             sDoneSheets: sDoneSheets,
             sError: sError,

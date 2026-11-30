@@ -39,6 +39,12 @@ def main() -> None:
     parser.add_argument("--reload", action="store_true", help="开发模式：代码改动后自动重启")
     args = parser.parse_args()
 
+    # PyCharm debug 模式下 asyncio.run 被 pydevd 补丁，与 uvicorn 的
+    # loop_factory 参数冲突，先垫片修复（无调试器时是空操作）
+    from app._debug_compat import apply as _apply_debug_compat
+
+    _apply_debug_compat()
+
     import uvicorn
 
     print("=" * 56)

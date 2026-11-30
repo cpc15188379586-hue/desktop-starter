@@ -21,6 +21,16 @@ export async function waitForBackend(timeoutMs = 15000) {
     }
     throw new Error("Python 后端启动超时，请检查 sidecar 是否正确构建。");
 }
+/** 探测 18765 端口是否已有健康后端（复用上一会话进程 / 手动 python run.py）。 */
+export async function checkBackendHealth() {
+    try {
+        await request("/api/health");
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
 export function getConfig() {
     return request("/api/importer/config");
 }
