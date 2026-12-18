@@ -10,6 +10,10 @@
 - 导入范围（sheet 列表）参数化，支持按业务单独导入，也支持一键导入全部；
 - 过程日志通过回调输出，便于界面实时展示；写入型 SQL 实时输出到日志。
 
+2026-12-18 同步：患者建档初始转归记录由 hdms_cnrds_vest（质控口径）改为
+hdms_patient_vest_record（患者档案「转归记录」页口径，与 Java 版患者导入一致：
+转后状态=治疗中，原因=首次建档），不再写 f_quarter / f_state。
+
 幂等性：所有表都先判重再插入，重复执行不会产生脏数据（与原脚本一致）。
 """
 
@@ -130,8 +134,8 @@ PATIENT_VAS_ALIAS = {
 
 ID_TYPE_ID_CARD = '1'    # 身份证
 
-# 默认转归状态：初次导入患者时自动建一条转归记录（hdms_cnrds_vest），口径与质控页面一致
-DEFAULT_VEST_STATE = '再次转入继续透析'
+# 患者转归初始记录：hdms_patient_vest_record（患者档案「转归记录」页同源），
+# 口径与 Java 版患者导入（PatientImportService）一致：转后状态=治疗中，原因=首次建档
 
 # 导入顺序（与模板第 2 行一致）
 IMPORT_ORDER = [
@@ -331,12 +335,6 @@ def pycode(name: str) -> str:
     except ImportError:
         return ''
     return ''.join(lazy_pinyin(name, style=Style.FIRST_LETTER)).upper()
-
-
-def current_quarter() -> str:
-    """当前年-季度，如 2026-Q4（转归记录 f_quarter 口径）。"""
-    today = dt.date.today()
-    return '%d-Q%d' % (today.year, (today.month - 1) // 3 + 1)
 
 
 # ============================================================================
@@ -1881,15 +1879,14 @@ class Importer:
             self.db.insert('hdms_patient_info', pdata)
             self.patient_ids[name] = fid
             added += 1
-            # 转归记录：初次导入默认建一条（hdms_cnrds_vest，质控「转归情况」页签同源），
-            # 否则质控提取/患者状态页无数据。转归日期=导入当天，季度按当天推算。
-            self.db.insert('hdms_cnrds_vest', {
+            # 转归记录：初次导入默认建一条（hdms_patient_vest_record，患者档案「转归记录」页同源），
+            # 口径与 Java 版患者导入一致：转后状态=治疗中，原因=首次建档
+            self.db.insert('hdms_patient_vest_record', {
                 'f_id': SNOW.next(),
                 'f_patient_id': fid,
-                'f_quarter': current_quarter(),
-                'f_treat_state': DEFAULT_VEST_STATE,
-                'f_record_date': dt.date.today().strftime('%Y-%m-%d'),
-                'f_state': '0',
+                'f_record_date': dt.datetime.now(),
+                'f_curr_state': '1',    # 字典 TREAT_STATE：1=治疗中
+                'f_cause': '首次建档',
                 'f_hosptial_area': area,
                 'f_creator_time': dt.datetime.now(),
                 'f_tenant_id': TENANT,
